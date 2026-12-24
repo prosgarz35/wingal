@@ -460,12 +460,12 @@ fn sync_dir(src_root: &Path, dst_root: &Path, threads: usize) -> Result<usize, S
 const CONSOLE_W: usize = 32;
 const CONSOLE_H: usize = 6;
 const BG_WHITE: u16 = 0x00F0;
-const ATTR_TEXT: u16 = BG_WHITE | 0x0000; // black on white
+const ATTR_TEXT: u16 = BG_WHITE; // black on white
 const ATTR_MUTED: u16 = BG_WHITE | 0x0008; // gray on white
 const ATTR_BLUE: u16 = BG_WHITE | 0x0009; // bright blue on white
 
 fn progress_parts(done: usize, total: usize) -> (usize, usize) {
-    let pct = if total == 0 { 0 } else { (done * 100 / total).min(100) };
+    let pct = (done * 100).checked_div(total).unwrap_or(0).min(100);
     let filled = pct / 5;
     (filled, 20 - filled)
 }
