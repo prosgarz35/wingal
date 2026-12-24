@@ -1,0 +1,69 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust x86_64-pc-windows-msvc toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Lint (clippy)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --locked --release --all-targets -- -D warnings
+
+      - name: Run tests (release)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --release
+
+      - name: Build Windows x86-64 exe
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --locked --release
+          $sz = [math]::Round((Get-Item "target/release/wingal.exe").Length / 1KB, 1)
+          Write-Host "Built target/release/wingal.exe ($sz KB)"
+
+      - name: Replace GitHub Release with current build
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $sha = "${{ github.sha }}".Substring(0, 7)
+          $tag = "build-$sha"
+          $oldTags = gh release list --limit 100 --json tagName --jq '.[].tagName'
+          foreach ($t in $oldTags) {
+            if ($t) {
+              gh release delete $t --cleanup-tag --yes
+            }
+          }
+          gh release create $tag target/release/wingal.exe galnet.cfg `
+            --target "${{ github.sha }}" `
+            --title "wingal ($tag)" `
+            --notes "Windows x86-64 build from branch ``main`` (commit ``$sha``)." `
+            --latest
