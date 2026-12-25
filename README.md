@@ -6,7 +6,7 @@
 
 Для рабочей станции нужны **2 файла в одной папке**:
 
-- `wingal.exe` — лаунчер (~293 KB, x86-64).
+- `wingal.exe` — лаунчер (~303 KB, x86-64).
 - `galnet.cfg` — единый конфиг без `#include` и без `user.inc`.
 
 Готовую сборку можно забрать в **Releases** репозитория.
@@ -21,7 +21,7 @@
    !base=mirs
    ```
    *(Ведущий `!` обязателен — так строки игнорируются парсером `atlexec.exe`. `!instance=` необязателен: если его убрать или оставить пустым, используется просто `%srv%`.)*
-2. Настраивает User DSN в `HKCU` через `odbcconf.exe` (`SQLSRV32.dll` → `%srv%\%instance%`).
+2. Настраивает User DSN в `HKCU` через `odbcconf.exe` (`SQLSRV32.dll` → `%srv%\%instance%` или `%srv%`, если `!instance=` не задан).
 3. Чистит `*.tmp` в `C:\Gal9_<officen>\<base>\` и `%userprofile%\Documents\Galaktika\Gal9_<officen>\<base>\`.
 4. Многопоточно (4 потока) синхронизирует `\\<srv>\Gal<officen>\SyncData` → `C:\Gal9_<officen>\` по `size + mtime ± 2 с` (с сохранением `mtime` и до 2 повторов при ошибке). Локальные лишние файлы не удаляет.
 5. Копирует `uni_conf.crf` в профиль пользователя, только если файл новее.

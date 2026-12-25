@@ -456,7 +456,7 @@ fn sync_dir(src_root: &Path, dst_root: &Path, threads: usize, show_ui: bool) -> 
                 }
                 if show_ui {
                     let cur = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    let step = (cur * 100 / total) / 5;
+                    let (step, _) = progress_parts(cur, total);
                     if last_step.swap(step, Ordering::Relaxed) != step {
                         draw_progress(cur, total);
                     }
@@ -493,10 +493,8 @@ fn progress_parts(done: usize, total: usize) -> (usize, usize) {
 }
 
 fn center_line(text: &str, width: usize) -> String {
-    let len = text.chars().count();
-    let pad = width.saturating_sub(len) / 2;
-    let right = width.saturating_sub(len + pad + 1);
-    format!("{}{text}{}", " ".repeat(pad), " ".repeat(right))
+    let pad = width.saturating_sub(text.chars().count()) / 2;
+    format!("{}{text}", " ".repeat(pad))
 }
 
 fn setup_progress_console() {
@@ -748,7 +746,7 @@ fn copy_if_diff(src: &Path, dst: &Path, src_len: u64, src_mtime: SystemTime) -> 
 
 fn copy_if_newer(src: &Path, dst: &Path) -> io::Result<bool> {
     let src_meta = fs::metadata(src)?;
-    let src_mtime = src_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    let src_mtime = src_meta.modified()?;
     if let Ok(dst_meta) = fs::metadata(dst) {
         if let Ok(dst_mtime) = dst_meta.modified() {
             if src_mtime <= dst_mtime {
@@ -916,7 +914,7 @@ mod tests {
         assert_eq!(progress_parts(0, 0), (0, 20));
         assert_eq!(progress_parts(50, 100), (10, 10));
         assert_eq!(progress_parts(6430, 6430), (20, 0));
-        assert_eq!(center_line("ПРОГРЕСС", 32).chars().count(), 31);
+        assert_eq!(center_line("ПРОГРЕСС", 32), format!("{}ПРОГРЕСС", " ".repeat(12)));
     }
 
     #[test]
