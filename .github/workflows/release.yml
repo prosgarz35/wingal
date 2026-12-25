@@ -21,7 +21,7 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install stable Rust x86_64-pc-windows-msvc toolchain
         uses: dtolnay/rust-toolchain@stable
