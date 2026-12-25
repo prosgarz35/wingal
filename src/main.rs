@@ -85,7 +85,7 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("Failed to create {}: {e}", local_base.display()))?;
     clean_tmp(&local_base);
 
-    let _ = sync_dir(&share.join("SyncData"), &local, SYNC_THREADS)?;
+    let _ = sync_dir(&share.join("SyncData"), &local, SYNC_THREADS, true)?;
 
     fs::create_dir_all(&docs).map_err(|e| format!("Failed to create {}: {e}", docs.display()))?;
     clean_tmp(&docs);
@@ -152,7 +152,6 @@ fn load_or_prompt_creds(target: &str, reset: bool) -> Result<(String, String), S
 }
 
 fn read_password(prompt: &str) -> Result<String, String> {
-    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
     const ENABLE_ECHO_INPUT: u32 = 0x0004;
 
     print!("{prompt}");
@@ -348,6 +347,21 @@ extern "system" {
     fn MessageBoxW(hwnd: *mut core::ffi::c_void, text: *const u16, caption: *const u16, utype: u32) -> i32;
 }
 
+const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+const GWL_STYLE: i32 = -16;
+const WS_OVERLAPPEDWINDOW: i32 = 0x00CF_0000;
+const WS_CHROME: i32 = 0x00FF_0000; // WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_HSCROLL
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_FRAMECHANGED: u32 = 0x0020;
+const SWP_SHOWWINDOW: u32 = 0x0040;
+const SM_CXSCREEN: i32 = 0;
+const SM_CYSCREEN: i32 = 1;
+const SB_BOTH: i32 = 3;
+const ATTR_DEFAULT: u16 = 0x0007;
+
 fn parse_launcher_vars(cfg: &str) -> Result<(String, Option<String>, String, String), String> {
     let (mut srv, mut instance, mut officen, mut base) = (None, None, None, None);
     for raw in cfg.lines() {
@@ -399,7 +413,7 @@ fn clean_tmp(dir: &Path) {
     }
 }
 
-fn sync_dir(src_root: &Path, dst_root: &Path, threads: usize) -> Result<usize, String> {
+fn sync_dir(src_root: &Path, dst_root: &Path, threads: usize, show_ui: bool) -> Result<usize, String> {
     if !src_root.is_dir() {
         return Err(format!("Source directory not found: {}", src_root.display()));
     }
@@ -407,8 +421,10 @@ fn sync_dir(src_root: &Path, dst_root: &Path, threads: usize) -> Result<usize, S
         .map_err(|e| format!("Failed to create {}: {e}", dst_root.display()))?;
 
     let mut files = Vec::new();
-    setup_progress_console();
-    draw_progress(0, 0);
+    if show_ui {
+        setup_progress_console();
+        draw_progress(0, 0);
+    }
     collect_files(src_root, dst_root, &mut files)?;
 
     let total = files.len();
@@ -438,20 +454,22 @@ fn sync_dir(src_root: &Path, dst_root: &Path, threads: usize) -> Result<usize, S
                             .push(format!("{} -> {}: {e}", src.display(), dst.display()));
                     }
                 }
-                let cur = done.fetch_add(1, Ordering::Relaxed) + 1;
-                let step = (cur * 100 / total) / 5;
-                if last_step.swap(step, Ordering::Relaxed) != step {
-                    draw_progress(cur, total);
+                if show_ui {
+                    let cur = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    let step = (cur * 100 / total) / 5;
+                    if last_step.swap(step, Ordering::Relaxed) != step {
+                        draw_progress(cur, total);
+                    }
                 }
             });
         }
     });
-    draw_progress(total, total);
+    if show_ui {
+        draw_progress(total, total);
+    }
 
     let errs = errors.into_inner().unwrap();
-    set_console_enabled(true);
     if !errs.is_empty() {
-        reset_console_attr();
         return Err(format!(
             "Sync failed ({} error(s)), first: {}",
             errs.len(),
@@ -482,8 +500,6 @@ fn center_line(text: &str, width: usize) -> String {
 }
 
 fn setup_progress_console() {
-    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
-    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
     const ENABLE_MOUSE_INPUT: u32 = 0x0010;
     const ENABLE_QUICK_EDIT_MODE: u32 = 0x0040;
     const ENABLE_EXTENDED_FLAGS: u32 = 0x0080;
@@ -528,63 +544,47 @@ fn setup_progress_console() {
             }
             thread::sleep(Duration::from_millis(15));
         }
-        SetConsoleTextAttribute(h, ATTR_TEXT);
         if GetConsoleScreenBufferInfo(h, &mut csbi) != 0 {
-            let cells = (csbi.size.x as u32) * (csbi.size.y as u32);
-            let origin = Coord { x: 0, y: 0 };
-            let mut written: u32 = 0;
-            FillConsoleOutputCharacterW(h, b' ' as u16, cells, origin, &mut written);
-            FillConsoleOutputAttribute(h, ATTR_TEXT, cells, origin, &mut written);
-            SetConsoleCursorPosition(h, origin);
+            fill_console(h, csbi.size.x, csbi.size.y, ATTR_TEXT);
         }
         center_and_disable_console(h);
     }
 }
 
-fn reset_console_attr() {
-    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
-    unsafe {
-        let h = GetStdHandle(STD_OUTPUT_HANDLE);
-        if !h.is_null() {
-            SetConsoleTextAttribute(h, 0x0007);
-        }
-    }
+unsafe fn fill_console(h: *mut core::ffi::c_void, cols: i16, rows: i16, attr: u16) {
+    SetConsoleTextAttribute(h, attr);
+    let cells = (cols as u32) * (rows as u32);
+    let origin = Coord { x: 0, y: 0 };
+    let mut written: u32 = 0;
+    FillConsoleOutputCharacterW(h, b' ' as u16, cells, origin, &mut written);
+    FillConsoleOutputAttribute(h, attr, cells, origin, &mut written);
+    SetConsoleCursorPosition(h, origin);
 }
 
 fn restore_console_for_prompt() {
-    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
-    const GWL_STYLE: i32 = -16;
-    const WS_OVERLAPPEDWINDOW: i32 = 0x00CF_0000;
-    const SWP_NOZORDER: u32 = 0x0004;
-    const SWP_FRAMECHANGED: u32 = 0x0020;
-    const SWP_SHOWWINDOW: u32 = 0x0040;
-    const SM_CXSCREEN: i32 = 0;
-    const SM_CYSCREEN: i32 = 1;
     const PROMPT_W: i16 = 64;
     const PROMPT_H: i16 = 12;
 
     unsafe {
+        let hwnd = GetConsoleWindow();
+        if !hwnd.is_null() {
+            // Restore window frame BEFORE resizing so GetWindowRect reflects the framed 64x12 size.
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            SetWindowLongW(hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
+            SetWindowPos(hwnd, ptr::null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOSIZE | SWP_NOMOVE);
+            let _ = EnableWindow(hwnd, 1);
+        }
         let h = GetStdHandle(STD_OUTPUT_HANDLE);
         if !h.is_null() {
             let cursor = ConsoleCursorInfo { size: 25, visible: 1 };
             SetConsoleCursorInfo(h, &cursor);
-            SetConsoleTextAttribute(h, 0x0007);
             let buf = Coord { x: PROMPT_W, y: PROMPT_H };
             let win = SmallRect { left: 0, top: 0, right: PROMPT_W - 1, bottom: PROMPT_H - 1 };
             SetConsoleScreenBufferSize(h, buf);
             SetConsoleWindowInfo(h, 1, &win);
-            let cells = (PROMPT_W as u32) * (PROMPT_H as u32);
-            let origin = Coord { x: 0, y: 0 };
-            let mut written: u32 = 0;
-            FillConsoleOutputCharacterW(h, b' ' as u16, cells, origin, &mut written);
-            FillConsoleOutputAttribute(h, 0x0007, cells, origin, &mut written);
-            SetConsoleCursorPosition(h, origin);
+            fill_console(h, PROMPT_W, PROMPT_H, ATTR_DEFAULT);
         }
-        let hwnd = GetConsoleWindow();
         if !hwnd.is_null() {
-            let style = GetWindowLongW(hwnd, GWL_STYLE);
-            SetWindowLongW(hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
-            let _ = EnableWindow(hwnd, 1);
             let mut rect = Rect { left: 0, top: 0, right: 0, bottom: 0 };
             if GetWindowRect(hwnd, &mut rect) != 0 {
                 let w = rect.right - rect.left;
@@ -600,15 +600,6 @@ fn restore_console_for_prompt() {
 }
 
 fn strip_console_chrome() {
-    const GWL_STYLE: i32 = -16;
-    // WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_VSCROLL | WS_HSCROLL
-    const WS_CHROME: i32 = 0x00FF_0000;
-    const SWP_NOSIZE: u32 = 0x0001;
-    const SWP_NOMOVE: u32 = 0x0002;
-    const SWP_NOZORDER: u32 = 0x0004;
-    const SWP_FRAMECHANGED: u32 = 0x0020;
-    const SB_BOTH: i32 = 3;
-
     unsafe {
         let hwnd = GetConsoleWindow();
         if hwnd.is_null() {
@@ -622,13 +613,6 @@ fn strip_console_chrome() {
 }
 
 fn center_and_disable_console(h_out: *mut core::ffi::c_void) {
-    const SWP_NOZORDER: u32 = 0x0004;
-    const SWP_FRAMECHANGED: u32 = 0x0020;
-    const SWP_SHOWWINDOW: u32 = 0x0040;
-    const SM_CXSCREEN: i32 = 0;
-    const SM_CYSCREEN: i32 = 1;
-    const SB_BOTH: i32 = 3;
-
     unsafe {
         let hwnd = GetConsoleWindow();
         if hwnd.is_null() {
@@ -660,15 +644,6 @@ fn center_and_disable_console(h_out: *mut core::ffi::c_void) {
     }
 }
 
-fn set_console_enabled(enabled: bool) {
-    unsafe {
-        let hwnd = GetConsoleWindow();
-        if !hwnd.is_null() {
-            let _ = EnableWindow(hwnd, i32::from(enabled));
-        }
-    }
-}
-
 fn show_console(visible: bool) {
     const SW_HIDE: i32 = 0;
     const SW_SHOW: i32 = 5;
@@ -683,7 +658,6 @@ fn show_console(visible: bool) {
 static DRAW_LOCK: Mutex<()> = Mutex::new(());
 
 fn draw_progress(done: usize, total: usize) {
-    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
     let _guard = DRAW_LOCK.lock().unwrap();
     let (filled, empty) = progress_parts(done, total);
     unsafe {
@@ -808,9 +782,7 @@ fn copy_with_retry(src: &Path, dst: &Path, src_mtime: SystemTime) -> io::Result<
 }
 
 fn time_diff(a: SystemTime, b: SystemTime) -> Duration {
-    a.duration_since(b)
-        .or_else(|e| Ok::<Duration, ()>(e.duration()))
-        .unwrap_or(Duration::ZERO)
+    a.duration_since(b).unwrap_or_else(|e| e.duration())
 }
 
 #[cfg(test)]
@@ -856,17 +828,17 @@ mod tests {
         fs::write(src.join("exe/app.dll"), b"v1").unwrap();
         fs::write(dst.join("user.inc"), b"local").unwrap();
 
-        assert_eq!(sync_dir(&src, &dst, 4).unwrap(), 1);
+        assert_eq!(sync_dir(&src, &dst, 4, false).unwrap(), 1);
         assert!(dst.join("empty").is_dir());
         assert!(dst.join("mirs").is_dir());
         assert_eq!(fs::read(dst.join("user.inc")).unwrap(), b"local");
 
         // Second pass skips unchanged file.
-        assert_eq!(sync_dir(&src, &dst, 4).unwrap(), 0);
+        assert_eq!(sync_dir(&src, &dst, 4, false).unwrap(), 0);
 
         // Size change triggers update.
         fs::write(src.join("exe/app.dll"), b"v2_bigger").unwrap();
-        assert_eq!(sync_dir(&src, &dst, 4).unwrap(), 1);
+        assert_eq!(sync_dir(&src, &dst, 4, false).unwrap(), 1);
         assert_eq!(fs::read(dst.join("exe/app.dll")).unwrap(), b"v2_bigger");
 
         let _ = fs::remove_dir_all(&root);
@@ -879,11 +851,11 @@ mod tests {
         let dst = root.join("приемник dir");
 
         // Missing source directory returns Err.
-        assert!(sync_dir(&src, &dst, 4).is_err());
+        assert!(sync_dir(&src, &dst, 4, false).is_err());
 
         // Only empty subdirectory, 0 files.
         fs::create_dir_all(src.join("only_empty")).unwrap();
-        assert_eq!(sync_dir(&src, &dst, 4).unwrap(), 0);
+        assert_eq!(sync_dir(&src, &dst, 4, false).unwrap(), 0);
         assert!(dst.join("only_empty").is_dir());
 
         // mtime tolerance: 1s skipped, 5s copied (including rollback to older mtime).
@@ -894,9 +866,9 @@ mod tests {
         fs::write(&df, b"1234").unwrap();
         File::options().write(true).open(&sf).unwrap().set_modified(base_t + Duration::from_secs(1)).unwrap();
         File::options().write(true).open(&df).unwrap().set_modified(base_t).unwrap();
-        assert_eq!(sync_dir(&src, &dst, 4).unwrap(), 0);
+        assert_eq!(sync_dir(&src, &dst, 4, false).unwrap(), 0);
         File::options().write(true).open(&sf).unwrap().set_modified(base_t - Duration::from_secs(5)).unwrap();
-        assert_eq!(sync_dir(&src, &dst, 4).unwrap(), 1);
+        assert_eq!(sync_dir(&src, &dst, 4, false).unwrap(), 1);
 
         // clean_tmp ignores missing dir, dir named *.tmp, and non-tmp suffix.
         clean_tmp(&root.join("no_such_dir"));
