@@ -67,7 +67,11 @@ fn run() -> Result<(), String> {
         .join(format!("Gal9_{officen}"))
         .join(&base);
 
-    let dsn = format!(r"DSN={base}|server={srv}\{instance}|database={base}");
+    let odbc_server = match &instance {
+        Some(inst) => format!(r"{srv}\{inst}"),
+        None => srv.clone(),
+    };
+    let dsn = format!(r"DSN={base}|server={odbc_server}|database={base}");
     // odbcconf uses a custom parser and rejects \" escaping emitted by Command::args.
     let odbc_status = Command::new("odbcconf.exe")
         .raw_arg(format!(r#"/a {{configdsn "SQL Server" "{dsn}"}}"#))
@@ -344,7 +348,7 @@ extern "system" {
     fn MessageBoxW(hwnd: *mut core::ffi::c_void, text: *const u16, caption: *const u16, utype: u32) -> i32;
 }
 
-fn parse_launcher_vars(cfg: &str) -> Result<(String, String, String, String), String> {
+fn parse_launcher_vars(cfg: &str) -> Result<(String, Option<String>, String, String), String> {
     let (mut srv, mut instance, mut officen, mut base) = (None, None, None, None);
     for raw in cfg.lines() {
         // Leading '!' keeps launcher variables ignored by atlexec's config parser.
@@ -368,7 +372,7 @@ fn parse_launcher_vars(cfg: &str) -> Result<(String, String, String, String), St
     }
     Ok((
         srv.ok_or("Missing !srv=... in galnet.cfg")?,
-        instance.ok_or("Missing !instance=... in galnet.cfg")?,
+        instance,
         officen.ok_or("Missing !officen=... in galnet.cfg")?,
         base.ok_or("Missing !base=... in galnet.cfg")?,
     ))
@@ -925,7 +929,12 @@ mod tests {
         let ok = "!  srv = 10.0.0.1 \r\n!instance=gal8\r\n!officen=234\r\n!base=mirs\r\n[System]\nsrv=wrong\n";
         assert_eq!(
             parse_launcher_vars(ok).unwrap(),
-            ("10.0.0.1".into(), "gal8".into(), "234".into(), "mirs".into())
+            ("10.0.0.1".into(), Some("gal8".into()), "234".into(), "mirs".into())
+        );
+        let no_inst = "!srv=10.0.0.1\n!instance=\n!officen=234\n!base=mirs\n";
+        assert_eq!(
+            parse_launcher_vars(no_inst).unwrap(),
+            ("10.0.0.1".into(), None, "234".into(), "mirs".into())
         );
         assert!(parse_launcher_vars("!srv=10.0.0.1\n").is_err());
     }
