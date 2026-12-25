@@ -587,16 +587,18 @@ fn restore_console_for_prompt() {
         if !hwnd.is_null() {
             let mut rect = Rect { left: 0, top: 0, right: 0, bottom: 0 };
             if GetWindowRect(hwnd, &mut rect) != 0 {
-                let w = rect.right - rect.left;
-                let hh = rect.bottom - rect.top;
-                let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
-                let y = (GetSystemMetrics(SM_CYSCREEN) - hh) / 2;
-                SetWindowPos(hwnd, ptr::null_mut(), x, y, w, hh, SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+                center_window(hwnd, rect.right - rect.left, rect.bottom - rect.top);
             } else {
                 show_console(true);
             }
         }
     }
+}
+
+unsafe fn center_window(hwnd: *mut core::ffi::c_void, w: i32, h: i32) {
+    let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+    let y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+    SetWindowPos(hwnd, ptr::null_mut(), x, y, w, h, SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
 }
 
 fn strip_console_chrome() {
@@ -636,9 +638,7 @@ fn center_and_disable_console(h_out: *mut core::ffi::c_void) {
             }
             (rect.right - rect.left, rect.bottom - rect.top)
         };
-        let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
-        let y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
-        SetWindowPos(hwnd, ptr::null_mut(), x, y, w, h, SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        center_window(hwnd, w, h);
         // Disable window input so neither left-click nor right-click context menu can pause syncing.
         let _ = EnableWindow(hwnd, 0);
     }
