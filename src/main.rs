@@ -679,12 +679,18 @@ impl Drop for SingleInstance {
 }
 
 fn acquire_single_instance(name: &str) -> Option<SingleInstance> {
+    const ERROR_ACCESS_DENIED: u32 = 5;
     const ERROR_ALREADY_EXISTS: u32 = 183;
     let name_w = to_wide(name);
     unsafe {
         let h = CreateMutexW(ptr::null_mut(), 0, name_w.as_ptr());
-        if !h.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+        let err = GetLastError();
+        if !h.is_null() && err == ERROR_ALREADY_EXISTS {
             CloseHandle(h);
+            return None;
+        }
+        // Elevated existing instance returns null + ERROR_ACCESS_DENIED; fail open on other null errors so launch never dies silently.
+        if h.is_null() && err == ERROR_ACCESS_DENIED {
             return None;
         }
         Some(SingleInstance(h))
