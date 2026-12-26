@@ -3,7 +3,7 @@ name: Build & Release
 on:
   push:
     branches: [main]
-    paths-ignore: ['README.md']
+    paths-ignore: ['README.md', 'AGENTS.md']
   workflow_dispatch:
 
 permissions:

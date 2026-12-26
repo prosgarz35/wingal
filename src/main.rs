@@ -56,6 +56,10 @@ fn run() -> Result<(), String> {
     let cfg_text = fs::read_to_string(&cfg_path)
         .map_err(|e| format!("Failed to read {}: {e}", cfg_path.display()))?;
     let (srv, instance, officen, base) = parse_launcher_vars(&cfg_text)?;
+    // Prevent concurrent double-click launches from racing on the same target directory.
+    let Some(_lock) = acquire_single_instance(&format!(r"Local\wingal_{officen}_{base}")) else {
+        return Ok(());
+    };
     let cred_target = format!("wingal:{base}");
 
     let share = PathBuf::from(format!(r"\\{srv}\Gal{officen}"));
@@ -85,7 +89,7 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("Failed to create {}: {e}", local_base.display()))?;
     clean_tmp(&local_base);
 
-    let _ = sync_dir(&share.join("SyncData"), &local, SYNC_THREADS, true)?;
+    let _ = sync_dir(&share.join("SyncData"), &local, SYNC_THREADS, owns_console())?;
 
     fs::create_dir_all(&docs).map_err(|e| format!("Failed to create {}: {e}", docs.display()))?;
     clean_tmp(&docs);
@@ -332,6 +336,10 @@ extern "system" {
     fn FillConsoleOutputCharacterW(handle: *mut core::ffi::c_void, ch: u16, length: u32, write_coord: Coord, written: *mut u32) -> i32;
     fn FillConsoleOutputAttribute(handle: *mut core::ffi::c_void, attr: u16, length: u32, write_coord: Coord, written: *mut u32) -> i32;
     fn GetConsoleWindow() -> *mut core::ffi::c_void;
+    fn GetConsoleProcessList(process_list: *mut u32, process_count: u32) -> u32;
+    fn CreateMutexW(attrs: *mut core::ffi::c_void, initial_owner: i32, name: *const u16) -> *mut core::ffi::c_void;
+    fn GetLastError() -> u32;
+    fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
 }
 
 #[link(name = "user32")]
@@ -364,7 +372,7 @@ const ATTR_DEFAULT: u16 = 0x0007;
 
 fn parse_launcher_vars(cfg: &str) -> Result<(String, Option<String>, String, String), String> {
     let (mut srv, mut instance, mut officen, mut base) = (None, None, None, None);
-    for raw in cfg.lines() {
+    for raw in cfg.trim_start_matches('\u{feff}').lines() {
         // Leading '!' keeps launcher variables ignored by atlexec's config parser.
         let Some(rest) = raw.trim().strip_prefix('!') else {
             continue;
@@ -376,13 +384,21 @@ fn parse_launcher_vars(cfg: &str) -> Result<(String, Option<String>, String, Str
         if val.is_empty() {
             continue;
         }
-        match k.trim().to_ascii_lowercase().as_str() {
-            "srv" => srv = Some(val.to_string()),
-            "instance" => instance = Some(val.to_string()),
-            "officen" => officen = Some(val.to_string()),
-            "base" => base = Some(val.to_string()),
-            _ => {}
+        let key = k.trim().to_ascii_lowercase();
+        let slot = match key.as_str() {
+            "srv" => &mut srv,
+            "instance" => &mut instance,
+            "officen" => &mut officen,
+            "base" => &mut base,
+            _ => continue,
+        };
+        if val
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '{' | '}' | '|' | '\\'))
+        {
+            return Err(format!("Invalid character in !{key} in galnet.cfg"));
         }
+        *slot = Some(val.to_string());
     }
     Ok((
         srv.ok_or("Missing !srv=... in galnet.cfg")?,
@@ -431,7 +447,7 @@ fn sync_dir(src_root: &Path, dst_root: &Path, threads: usize, show_ui: bool) -> 
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let copied = AtomicUsize::new(0);
-    let last_step = AtomicUsize::new(usize::MAX);
+    let last_step = AtomicUsize::new(0);
     let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let workers = threads.max(1).min(total.max(1));
 
@@ -457,7 +473,7 @@ fn sync_dir(src_root: &Path, dst_root: &Path, threads: usize, show_ui: bool) -> 
                 if show_ui {
                     let cur = done.fetch_add(1, Ordering::Relaxed) + 1;
                     let (step, _) = progress_parts(cur, total);
-                    if last_step.swap(step, Ordering::Relaxed) != step {
+                    if last_step.fetch_max(step, Ordering::Relaxed) < step {
                         draw_progress(cur, total);
                     }
                 }
@@ -562,6 +578,9 @@ unsafe fn fill_console(h: *mut core::ffi::c_void, cols: i16, rows: i16, attr: u1
 fn restore_console_for_prompt() {
     const PROMPT_W: i16 = 64;
     const PROMPT_H: i16 = 12;
+    if !owns_console() {
+        return;
+    }
 
     unsafe {
         let hwnd = GetConsoleWindow();
@@ -642,9 +661,42 @@ fn center_and_disable_console(h_out: *mut core::ffi::c_void) {
     }
 }
 
+fn owns_console() -> bool {
+    let mut pids = [0u32; 2];
+    unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 }
+}
+
+struct SingleInstance(*mut core::ffi::c_void);
+
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn acquire_single_instance(name: &str) -> Option<SingleInstance> {
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    let name_w = to_wide(name);
+    unsafe {
+        let h = CreateMutexW(ptr::null_mut(), 0, name_w.as_ptr());
+        if !h.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(h);
+            return None;
+        }
+        Some(SingleInstance(h))
+    }
+}
+
 fn show_console(visible: bool) {
     const SW_HIDE: i32 = 0;
     const SW_SHOW: i32 = 5;
+    if !owns_console() {
+        return;
+    }
     unsafe {
         let hwnd = GetConsoleWindow();
         if !hwnd.is_null() {
@@ -660,46 +712,41 @@ fn draw_progress(done: usize, total: usize) {
     let (filled, empty) = progress_parts(done, total);
     unsafe {
         let h = GetStdHandle(STD_OUTPUT_HANDLE);
-        if !h.is_null() {
-            // Read actual window size because conhost enforces a minimum width regardless of requested size.
-            let mut csbi = ConsoleScreenBufferInfo::default();
-            let (win_w, win_h) = if GetConsoleScreenBufferInfo(h, &mut csbi) != 0 {
-                (
-                    (csbi.window.right - csbi.window.left + 1) as usize,
-                    (csbi.window.bottom - csbi.window.top + 1) as usize,
-                )
-            } else {
-                (CONSOLE_W, CONSOLE_H)
-            };
-            let top_row = win_h.saturating_sub(2) / 2;
-            let title = center_line("ПРОГРЕСС", win_w);
-            let bar_pad = " ".repeat(win_w.saturating_sub(22) / 2);
-
-            SetConsoleTextAttribute(h, ATTR_TEXT);
-            SetConsoleCursorPosition(h, Coord { x: 0, y: top_row as i16 });
-            print!("{title}");
-            let _ = io::stdout().flush();
-
-            SetConsoleCursorPosition(h, Coord { x: 0, y: (top_row + 1) as i16 });
-            print!("{bar_pad}[");
-            let _ = io::stdout().flush();
-            SetConsoleTextAttribute(h, ATTR_BLUE);
-            print!("{}", "#".repeat(filled));
-            let _ = io::stdout().flush();
-            SetConsoleTextAttribute(h, ATTR_MUTED);
-            print!("{}", ".".repeat(empty));
-            let _ = io::stdout().flush();
-            SetConsoleTextAttribute(h, ATTR_TEXT);
-            print!("]");
-            let _ = io::stdout().flush();
+        if h.is_null() {
             return;
         }
+        // Read actual window size because conhost enforces a minimum width regardless of requested size.
+        let mut csbi = ConsoleScreenBufferInfo::default();
+        let (win_w, win_h) = if GetConsoleScreenBufferInfo(h, &mut csbi) != 0 {
+            (
+                (csbi.window.right - csbi.window.left + 1) as usize,
+                (csbi.window.bottom - csbi.window.top + 1) as usize,
+            )
+        } else {
+            (CONSOLE_W, CONSOLE_H)
+        };
+        let top_row = win_h.saturating_sub(2) / 2;
+        let title = center_line("ПРОГРЕСС", win_w);
+        let bar_pad = " ".repeat(win_w.saturating_sub(22) / 2);
+
+        SetConsoleTextAttribute(h, ATTR_TEXT);
+        SetConsoleCursorPosition(h, Coord { x: 0, y: top_row as i16 });
+        print!("{title}");
+        let _ = io::stdout().flush();
+
+        SetConsoleCursorPosition(h, Coord { x: 0, y: (top_row + 1) as i16 });
+        print!("{bar_pad}[");
+        let _ = io::stdout().flush();
+        SetConsoleTextAttribute(h, ATTR_BLUE);
+        print!("{}", "#".repeat(filled));
+        let _ = io::stdout().flush();
+        SetConsoleTextAttribute(h, ATTR_MUTED);
+        print!("{}", ".".repeat(empty));
+        let _ = io::stdout().flush();
+        SetConsoleTextAttribute(h, ATTR_TEXT);
+        print!("]");
+        let _ = io::stdout().flush();
     }
-    println!("{}", center_line("ПРОГРЕСС", CONSOLE_W));
-    println!(
-        "{}",
-        center_line(&format!("[{}{}]", "#".repeat(filled), ".".repeat(empty)), CONSOLE_W)
-    );
 }
 
 fn collect_files(
@@ -758,12 +805,40 @@ fn copy_if_newer(src: &Path, dst: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+// Windows-only binary: set_readonly(false) clears FILE_ATTRIBUTE_READONLY, not Unix mode bits.
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly(path: &Path) -> bool {
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            return fs::set_permissions(path, perms).is_ok();
+        }
+    }
+    false
+}
+
 fn copy_with_retry(src: &Path, dst: &Path, src_mtime: SystemTime) -> io::Result<()> {
     let mut last_err = None;
     for attempt in 0..=COPY_RETRIES {
-        match fs::copy(src, dst) {
+        let copied = fs::copy(src, dst).or_else(|e| {
+            if e.kind() == io::ErrorKind::PermissionDenied && clear_readonly(dst) {
+                fs::copy(src, dst)
+            } else {
+                Err(e)
+            }
+        });
+        match copied {
             Ok(_) => {
-                if let Ok(f) = File::options().write(true).open(dst) {
+                // fs::copy preserves source read-only bit; clear it lazily only if open(write) is denied.
+                let opened = File::options().write(true).open(dst).or_else(|e| {
+                    if e.kind() == io::ErrorKind::PermissionDenied && clear_readonly(dst) {
+                        File::options().write(true).open(dst)
+                    } else {
+                        Err(e)
+                    }
+                });
+                if let Ok(f) = opened {
                     let _ = f.set_modified(src_mtime);
                 }
                 return Ok(());
@@ -891,12 +966,31 @@ mod tests {
             assert!(copy_if_newer(&ns, &nd).is_err());
         }
 
+        // Read-only source file copies, syncs mtime, skips next pass, and overwrites when updated.
+        let ro_src = src.join("ro.dat");
+        let ro_dst = dst.join("ro.dat");
+        fs::write(&ro_src, b"ro1").unwrap();
+        File::options().write(true).open(&ro_src).unwrap().set_modified(base_t).unwrap();
+        let mut perms = fs::metadata(&ro_src).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_src, perms).unwrap();
+        assert_eq!(sync_dir(&src, &dst, 4, false).unwrap(), 1);
+        assert_eq!(sync_dir(&src, &dst, 4, false).unwrap(), 0);
+        clear_readonly(&ro_src);
+        fs::write(&ro_src, b"ro2_updated").unwrap();
+        let mut perms = fs::metadata(&ro_src).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_src, perms).unwrap();
+        assert_eq!(sync_dir(&src, &dst, 4, false).unwrap(), 1);
+        assert_eq!(fs::read(&ro_dst).unwrap(), b"ro2_updated");
+        clear_readonly(&ro_src);
+
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn parse_launcher_vars_reads_comment_header_and_requires_keys() {
-        let ok = "!  srv = 10.0.0.1 \r\n!instance=gal8\r\n!officen=234\r\n!base=mirs\r\n[System]\nsrv=wrong\n";
+        let ok = "\u{feff}!  srv = 10.0.0.1 \r\n!instance=gal8\r\n!officen=234\r\n!base=mirs\r\n!note: a = b c\r\n[System]\nsrv=wrong\n";
         assert_eq!(
             parse_launcher_vars(ok).unwrap(),
             ("10.0.0.1".into(), Some("gal8".into()), "234".into(), "mirs".into())
@@ -907,6 +1001,18 @@ mod tests {
             ("10.0.0.1".into(), None, "234".into(), "mirs".into())
         );
         assert!(parse_launcher_vars("!srv=10.0.0.1\n").is_err());
+        assert!(parse_launcher_vars("!srv=10.0.0.1\n!officen=234\n!base=mirs\"bad\n").is_err());
+        assert!(parse_launcher_vars("!srv=10.0.0.1\n!officen=234\n!base=mirs|x\n").is_err());
+    }
+
+    #[test]
+    fn single_instance_mutex_blocks_second_acquire_until_dropped() {
+        let name = r"Local\wingal_unit_test_mutex";
+        let first = acquire_single_instance(name);
+        assert!(first.is_some());
+        assert!(acquire_single_instance(name).is_none());
+        drop(first);
+        assert!(acquire_single_instance(name).is_some());
     }
 
     #[test]
