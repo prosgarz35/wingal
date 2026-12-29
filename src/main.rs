@@ -56,13 +56,14 @@ fn run() -> Result<(), String> {
     let cfg_text = fs::read_to_string(&cfg_path)
         .map_err(|e| format!("Failed to read {}: {e}", cfg_path.display()))?;
     let (srv, instance, officen, base) = parse_launcher_vars(&cfg_text)?;
+    // Local\ avoids SeCreateGlobalPrivilege (needed by Global\ on RDS) for single-user office PCs without UAC.
     // One mutex across all configs protects shared C:\Gal9_<officen> and ODBC DSN <base> during launch.
     let Some(_lock) = acquire_single_instance(r"Local\wingal") else {
         return Ok(());
     };
     let cred_target = format!("wingal:{base}");
     if reset_login {
-        cred_delete(&cred_target);
+        cred_delete(&cred_target)?;
     }
 
     let share = PathBuf::from(format!(r"\\{srv}\Gal{officen}"));
@@ -242,11 +243,17 @@ fn cred_write(target: &str, user: &str, pass: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn cred_delete(target: &str) {
+fn cred_delete(target: &str) -> Result<(), String> {
+    const ERROR_NOT_FOUND: u32 = 1168;
     let target_w = to_wide(target);
-    unsafe {
-        let _ = CredDeleteW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0);
+    let ok = unsafe { CredDeleteW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0) };
+    if ok == 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_NOT_FOUND as i32) {
+            return Err(format!("Failed to delete saved credentials ({err})"));
+        }
     }
+    Ok(())
 }
 
 #[repr(C)]
@@ -340,6 +347,7 @@ extern "system" {
     fn GetConsoleProcessList(process_list: *mut u32, process_count: u32) -> u32;
     fn CreateMutexW(attrs: *mut core::ffi::c_void, initial_owner: i32, name: *const u16) -> *mut core::ffi::c_void;
     fn GetLastError() -> u32;
+    fn SetLastError(err: u32);
     fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
 }
 
@@ -682,7 +690,7 @@ fn acquire_single_instance(name: &str) -> Option<SingleInstance> {
     const ERROR_ALREADY_EXISTS: u32 = 183;
     let name_w = to_wide(name);
     unsafe {
-        // Win32 documents CreateMutexW as setting GetLastError to ERROR_ALREADY_EXISTS or 0 on success.
+        SetLastError(0);
         let h = CreateMutexW(ptr::null_mut(), 0, name_w.as_ptr());
         let err = GetLastError();
         if !h.is_null() && err == ERROR_ALREADY_EXISTS {
@@ -1040,14 +1048,14 @@ mod tests {
     #[test]
     fn credential_manager_round_trip() {
         let target = "wingal:__unit_test__";
-        cred_delete(target);
+        cred_delete(target).unwrap();
         assert!(cred_read(target).is_none());
         cred_write(target, "test_user", "s3cr3t!тест").unwrap();
         assert_eq!(
             cred_read(target),
             Some(("test_user".to_string(), "s3cr3t!тест".to_string()))
         );
-        cred_delete(target);
+        cred_delete(target).unwrap();
         assert!(cred_read(target).is_none());
     }
 }
