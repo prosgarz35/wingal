@@ -11,6 +11,7 @@ permissions:
 
 concurrency:
   group: release
+  # If a cancelled run leaves an extra old tag after uploading the new one, the next green run cleans it up.
   cancel-in-progress: true
 
 env:

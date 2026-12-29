@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 const SYNC_THREADS: usize = 4;
 const COPY_RETRIES: usize = 2;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
-// SMB 1.0 timestamp granularity tolerance so unchanged files are not recopied.
+// SMB 1.0 timestamp granularity tolerance; avoids hashing ~2.85 GB on every launch (assumes updates change size or mtime > 2s).
 const MTIME_TOLERANCE: Duration = Duration::from_secs(2);
 const CRED_TYPE_GENERIC: u32 = 1;
 
@@ -448,6 +448,7 @@ fn clean_tmp(dir: &Path) {
         };
         if ft.is_dir() {
             clean_tmp(&path);
+        // Locked *.tmp files owned by a running ERP instance are silently skipped (matches original wingal.bat).
         } else if ft.is_file()
             && path
                 .extension()
