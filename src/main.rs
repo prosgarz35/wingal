@@ -80,11 +80,16 @@ fn run() -> Result<(), String> {
         None => srv.clone(),
     };
     let dsn = format!(r"DSN={base}|server={odbc_server}|database={base}");
+    let system_root = env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .ok_or("SystemRoot is not set")?;
+    let odbcconf = system_root.join("System32").join("odbcconf.exe");
+    // Use absolute System32 path so CreateProcessW cannot pick a planted odbcconf.exe from exe_dir/cwd.
     // odbcconf uses a custom parser and rejects \" escaping emitted by Command::args.
-    let odbc_status = Command::new("odbcconf.exe")
+    let odbc_status = Command::new(&odbcconf)
         .raw_arg(format!(r#"/a {{configdsn "SQL Server" "{dsn}"}}"#))
         .status()
-        .map_err(|e| format!("Failed to run odbcconf.exe: {e}"))?;
+        .map_err(|e| format!("Failed to run {}: {e}", odbcconf.display()))?;
     if !odbc_status.success() {
         return Err(format!(r#"Failed to configure ODBC DSN "{base}"."#));
     }
