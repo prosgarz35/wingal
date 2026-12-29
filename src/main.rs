@@ -56,7 +56,7 @@ fn run() -> Result<(), String> {
     let cfg_text = fs::read_to_string(&cfg_path)
         .map_err(|e| format!("Failed to read {}: {e}", cfg_path.display()))?;
     let (srv, instance, officen, base) = parse_launcher_vars(&cfg_text)?;
-    // Local\ avoids SeCreateGlobalPrivilege (needed by Global\ on RDS) for single-user office PCs without UAC.
+    // Local\ scopes the mutex to the current user session on single-user office PCs without cross-session ACL setup.
     // One mutex across all configs protects shared C:\Gal9_<officen> and ODBC DSN <base> during launch.
     let Some(_lock) = acquire_single_instance(r"Local\wingal") else {
         return Ok(());
@@ -185,6 +185,7 @@ fn read_password(prompt: &str) -> Result<String, String> {
 }
 
 fn system32_dir() -> Result<PathBuf, String> {
+    // System32 path is always well under MAX_PATH (260) on supported Windows installations.
     let mut buf = [0u16; 260];
     let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
     if len == 0 || (len as usize) >= buf.len() {
