@@ -50,6 +50,7 @@ jobs:
           Write-Host "Built target/release/wingal.exe ($sz KB)"
 
       - name: Replace GitHub Release with current build
+        if: github.ref == 'refs/heads/main'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -58,13 +59,18 @@ jobs:
           $sha = "${{ github.sha }}".Substring(0, 7)
           $tag = "build-$sha"
           $oldTags = gh release list --limit 100 --json tagName --jq '.[].tagName'
+          # Upload/create before deleting old releases so a failed or cancelled run never leaves Releases empty.
+          if ($oldTags -contains $tag) {
+            gh release upload $tag target/release/wingal.exe galnet.cfg --clobber
+          } else {
+            gh release create $tag target/release/wingal.exe galnet.cfg `
+              --target "${{ github.sha }}" `
+              --title "wingal ($tag)" `
+              --notes "Windows x86-64 build from branch ``main`` (commit ``$sha``)." `
+              --latest
+          }
           foreach ($t in $oldTags) {
-            if ($t) {
+            if ($t -and $t -ne $tag) {
               gh release delete $t --cleanup-tag --yes
             }
           }
-          gh release create $tag target/release/wingal.exe galnet.cfg `
-            --target "${{ github.sha }}" `
-            --title "wingal ($tag)" `
-            --notes "Windows x86-64 build from branch ``main`` (commit ``$sha``)." `
-            --latest

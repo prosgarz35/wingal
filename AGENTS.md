@@ -163,7 +163,7 @@
 - **GitHub Actions (`.github/workflows/release.yml`):**
   - Раннер `windows-latest`, `actions/checkout@v7` (нативный Node.js 24 без предупреждений о депрекации Node 20), `dtolnay/rust-toolchain@stable` (`x86_64-pc-windows-msvc` + `clippy`).
   - Изменения только в `README.md` и `AGENTS.md` игнорируются (`paths-ignore`), чтобы правки документации не тратили минуты CI и не пересоздавали релиз.
-  - **Удаление старых релизов в шаге `Replace GitHub Release with current build` — намеренная политика владельца репозитория:** цикл `gh release delete $t --cleanup-tag --yes` удаляет предыдущие релизы перед созданием нового `build-<sha>` (`--latest`), чтобы на вкладке Releases всегда лежала ровно одна актуальная пара файлов `wingal.exe` + `galnet.cfg` без накопления архивных сборок. Не считать это «деструктивным багом CI».
+  - **Замена старых релизов в шаге `Replace GitHub Release with current build` — намеренная политика владельца репозитория:** публикация ограничена `refs/heads/main`; новый релиз `build-<sha>` создаётся/обновляется (`--clobber`) **до** удаления старых тегов (`gh release delete $t --cleanup-tag --yes` для `$t -ne $tag`), чтобы на вкладке Releases всегда лежала ровно одна актуальная сборка (`wingal.exe` + `galnet.cfg`) и отмена/сбой CI не оставляли Releases пустым. Не считать это «деструктивным багом CI».
 
 ---
 
