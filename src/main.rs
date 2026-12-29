@@ -56,11 +56,14 @@ fn run() -> Result<(), String> {
     let cfg_text = fs::read_to_string(&cfg_path)
         .map_err(|e| format!("Failed to read {}: {e}", cfg_path.display()))?;
     let (srv, instance, officen, base) = parse_launcher_vars(&cfg_text)?;
-    // Prevent concurrent double-click launches from racing on the same target directory.
-    let Some(_lock) = acquire_single_instance(&format!(r"Local\wingal_{officen}_{base}")) else {
+    // One mutex across all configs protects shared C:\Gal9_<officen> and ODBC DSN <base> during launch.
+    let Some(_lock) = acquire_single_instance(r"Local\wingal") else {
         return Ok(());
     };
     let cred_target = format!("wingal:{base}");
+    if reset_login {
+        cred_delete(&cred_target);
+    }
 
     let share = PathBuf::from(format!(r"\\{srv}\Gal{officen}"));
     let local = PathBuf::from(format!(r"C:\Gal9_{officen}"));
@@ -99,7 +102,7 @@ fn run() -> Result<(), String> {
     copy_if_newer(&uni_src, &uni_dst)
         .map_err(|e| format!("Failed to update uni_conf.crf. Close Galaktika and retry. ({e})"))?;
 
-    let (login, password) = load_or_prompt_creds(&cred_target, reset_login)?;
+    let (login, password) = load_or_prompt_creds(&cred_target)?;
 
     let atlexec = local.join("exe").join("atlexec.exe");
     let mut cmd = Command::new(&atlexec);
@@ -123,10 +126,8 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn load_or_prompt_creds(target: &str, reset: bool) -> Result<(String, String), String> {
-    if reset {
-        cred_delete(target);
-    } else if let Some(pair) = cred_read(target) {
+fn load_or_prompt_creds(target: &str) -> Result<(String, String), String> {
+    if let Some(pair) = cred_read(target) {
         return Ok(pair);
     }
 
@@ -166,8 +167,8 @@ fn read_password(prompt: &str) -> Result<String, String> {
         let handle = GetStdHandle(STD_INPUT_HANDLE);
         let mut mode: u32 = 0;
         let console_ok = !handle.is_null() && GetConsoleMode(handle, &mut mode) != 0;
-        if console_ok {
-            let _ = SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT);
+        if console_ok && SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT) == 0 {
+            return Err("Failed to disable password echo in console".to_string());
         }
         let read_res = io::stdin().lock().read_line(&mut pwd);
         if console_ok {
@@ -392,9 +393,11 @@ fn parse_launcher_vars(cfg: &str) -> Result<(String, Option<String>, String, Str
             "base" => &mut base,
             _ => continue,
         };
-        if val
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '"' | '{' | '}' | '|' | '\\'))
+        if (matches!(key.as_str(), "officen" | "base")
+            && (matches!(val, "." | "..") || val.contains(['/', ':'])))
+            || val
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '"' | '{' | '}' | '|' | '\\'))
         {
             return Err(format!("Invalid character in !{key} in galnet.cfg"));
         }
@@ -447,7 +450,6 @@ fn sync_dir(src_root: &Path, dst_root: &Path, threads: usize, show_ui: bool) -> 
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let copied = AtomicUsize::new(0);
-    let last_step = AtomicUsize::new(0);
     let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let workers = threads.max(1).min(total.max(1));
 
@@ -472,10 +474,7 @@ fn sync_dir(src_root: &Path, dst_root: &Path, threads: usize, show_ui: bool) -> 
                 }
                 if show_ui {
                     let cur = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    let (step, _) = progress_parts(cur, total);
-                    if last_step.fetch_max(step, Ordering::Relaxed) < step {
-                        draw_progress(cur, total);
-                    }
+                    draw_progress(cur, total);
                 }
             });
         }
@@ -683,6 +682,7 @@ fn acquire_single_instance(name: &str) -> Option<SingleInstance> {
     const ERROR_ALREADY_EXISTS: u32 = 183;
     let name_w = to_wide(name);
     unsafe {
+        // Win32 documents CreateMutexW as setting GetLastError to ERROR_ALREADY_EXISTS or 0 on success.
         let h = CreateMutexW(ptr::null_mut(), 0, name_w.as_ptr());
         let err = GetLastError();
         if !h.is_null() && err == ERROR_ALREADY_EXISTS {
@@ -711,11 +711,16 @@ fn show_console(visible: bool) {
     }
 }
 
-static DRAW_LOCK: Mutex<()> = Mutex::new(());
+static DRAW_STEP: Mutex<usize> = Mutex::new(0);
 
 fn draw_progress(done: usize, total: usize) {
-    let _guard = DRAW_LOCK.lock().unwrap();
     let (filled, empty) = progress_parts(done, total);
+    let step = filled;
+    let mut max_step = DRAW_STEP.lock().unwrap();
+    if done > 0 && step <= *max_step {
+        return;
+    }
+    *max_step = step;
     unsafe {
         let h = GetStdHandle(STD_OUTPUT_HANDLE);
         if h.is_null() {
@@ -1009,6 +1014,9 @@ mod tests {
         assert!(parse_launcher_vars("!srv=10.0.0.1\n").is_err());
         assert!(parse_launcher_vars("!srv=10.0.0.1\n!officen=234\n!base=mirs\"bad\n").is_err());
         assert!(parse_launcher_vars("!srv=10.0.0.1\n!officen=234\n!base=mirs|x\n").is_err());
+        assert!(parse_launcher_vars("!srv=10.0.0.1\n!officen=234\n!base=..\n").is_err());
+        assert!(parse_launcher_vars("!srv=10.0.0.1\n!officen=a/b\n!base=mirs\n").is_err());
+        assert!(parse_launcher_vars("!srv=10.0.0.1\n!officen=234\n!base=C:mirs\n").is_err());
     }
 
     #[test]
