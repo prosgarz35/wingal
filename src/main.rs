@@ -205,6 +205,7 @@ fn cred_read(target: &str) -> Option<(String, String)> {
     let target_w = to_wide(target);
     let mut cred_ptr: *mut CredentialW = ptr::null_mut();
     unsafe {
+        // Any CredReadW failure intentionally falls back to prompting login so user is never locked out.
         if CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) == 0 || cred_ptr.is_null() {
             return None;
         }

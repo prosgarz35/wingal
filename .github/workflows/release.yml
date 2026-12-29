@@ -10,7 +10,8 @@ permissions:
   contents: write
 
 concurrency:
-  group: release
+  # Scope concurrency per branch so a manual run on another branch cannot cancel a main release.
+  group: release-${{ github.ref }}
   # If a cancelled run leaves an extra old tag after uploading the new one, the next green run cleans it up.
   cancel-in-progress: true
 
