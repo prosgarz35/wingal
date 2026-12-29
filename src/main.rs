@@ -1,8 +1,8 @@
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, BufRead, Write};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -80,11 +80,8 @@ fn run() -> Result<(), String> {
         None => srv.clone(),
     };
     let dsn = format!(r"DSN={base}|server={odbc_server}|database={base}");
-    let system_root = env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .ok_or("SystemRoot is not set")?;
-    let odbcconf = system_root.join("System32").join("odbcconf.exe");
-    // Use absolute System32 path so CreateProcessW cannot pick a planted odbcconf.exe from exe_dir/cwd.
+    let odbcconf = system32_dir()?.join("odbcconf.exe");
+    // Use GetSystemDirectoryW so neither cwd/exe_dir nor an overridden SystemRoot env var can hijack odbcconf.exe.
     // odbcconf uses a custom parser and rejects \" escaping emitted by Command::args.
     let odbc_status = Command::new(&odbcconf)
         .raw_arg(format!(r#"/a {{configdsn "SQL Server" "{dsn}"}}"#))
@@ -172,6 +169,7 @@ fn read_password(prompt: &str) -> Result<String, String> {
     unsafe {
         let handle = GetStdHandle(STD_INPUT_HANDLE);
         let mut mode: u32 = 0;
+        // GetConsoleMode returns 0 for redirected/piped stdin, so only toggle echo on a real console handle.
         let console_ok = !handle.is_null() && GetConsoleMode(handle, &mut mode) != 0;
         if console_ok && SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT) == 0 {
             return Err("Failed to disable password echo in console".to_string());
@@ -184,6 +182,18 @@ fn read_password(prompt: &str) -> Result<String, String> {
         read_res.map_err(|e| format!("Failed to read password: {e}"))?;
     }
     Ok(pwd.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn system32_dir() -> Result<PathBuf, String> {
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 || (len as usize) >= buf.len() {
+        return Err(format!(
+            "Failed to locate System32 directory ({})",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(PathBuf::from(OsString::from_wide(&buf[..len as usize])))
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -353,6 +363,7 @@ extern "system" {
     fn CreateMutexW(attrs: *mut core::ffi::c_void, initial_owner: i32, name: *const u16) -> *mut core::ffi::c_void;
     fn GetLastError() -> u32;
     fn SetLastError(err: u32);
+    fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
     fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
 }
 
@@ -406,8 +417,9 @@ fn parse_launcher_vars(cfg: &str) -> Result<(String, Option<String>, String, Str
             "base" => &mut base,
             _ => continue,
         };
+        // ends_with('.') catches ".", "..", "...", and Windows trailing-dot normalization (e.g. "mirs." -> "mirs").
         if (matches!(key.as_str(), "officen" | "base")
-            && (matches!(val, "." | "..") || val.contains(['/', ':'])))
+            && (val.ends_with('.') || val.contains(['/', ':'])))
             || val
                 .chars()
                 .any(|c| c.is_whitespace() || matches!(c, '"' | '{' | '}' | '|' | '\\'))
@@ -1028,6 +1040,7 @@ mod tests {
         assert!(parse_launcher_vars("!srv=10.0.0.1\n!officen=234\n!base=mirs\"bad\n").is_err());
         assert!(parse_launcher_vars("!srv=10.0.0.1\n!officen=234\n!base=mirs|x\n").is_err());
         assert!(parse_launcher_vars("!srv=10.0.0.1\n!officen=234\n!base=..\n").is_err());
+        assert!(parse_launcher_vars("!srv=10.0.0.1\n!officen=234\n!base=mirs.\n").is_err());
         assert!(parse_launcher_vars("!srv=10.0.0.1\n!officen=a/b\n!base=mirs\n").is_err());
         assert!(parse_launcher_vars("!srv=10.0.0.1\n!officen=234\n!base=C:mirs\n").is_err());
     }
